@@ -22,6 +22,8 @@ src/bitfilters_duckdb_bloom_filter.cpp
 src/bitfilters_memory.cpp
 src/bitfilters_format.cpp
 src/bitfilters_bloom_filter.cpp
+src/bitfilters_diva.cpp
+src/bitfilters_diva_filter.cpp
 src/bitfilters_inspect.cpp
 src/vendor/quotient-filter/quotient_filter.cpp
 src/query_farm_telemetry.cpp)

@@ -6,6 +6,7 @@
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_aggregate_function_info.hpp"
 #include "bitfilters_bloom_filter.hpp"
+#include "bitfilters_diva_filter.hpp"
 #include "bitfilters_inspect.hpp"
 #include "bitfilters_duckdb_bloom_filter.hpp"
 #include "bitfilters_quotient_filter.hpp"
@@ -19,6 +20,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	LoadXorFilter(loader);
 	LoadBinaryFuseFilter(loader);
 	LoadBloomFilter(loader);
+	LoadDivaFilter(loader);
 	LoadBitfiltersInspect(loader);
 	LoadDuckDbBloomFilter(loader);
 

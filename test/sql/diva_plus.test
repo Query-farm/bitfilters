@@ -1,0 +1,149 @@
+# name: test/sql/diva_plus.test
+# description: Diva++ mode selection, serialized tries, legacy reads and inclusive bounds
+# group: [sql]
+
+require bitfilters
+
+# Captured with the original v1 writer, before adding the mode argument.
+statement ok
+SET VARIABLE legacy = from_hex('42464C540107021900000000000000004449564101100A000300000000000000010000000000000041000000000000000300000005000000030000000400000002000000080000000800000001000000410000000000000063617466726F6701002A00000000000000BAB0B13A373900000000000000000000');
+
+query IIII
+SELECT diva_filter_info(f).mode, diva_filter_contains(f, 'duck'),
+       diva_filter_may_contain_range(f, 'door', 'duck'), f = getvariable('legacy')
+FROM (SELECT diva_filter(k, 16, 'raw') f FROM (VALUES ('cat'), ('duck'), ('frog')) t(k));
+----
+raw	true	true	true
+
+query III
+SELECT diva_filter_info(getvariable('legacy')).mode, bitfilter_contains(getvariable('legacy'), 'cat'),
+       diva_filter_may_contain_range(getvariable('legacy'), 'frog', 'frog');
+----
+raw	true	true
+
+query IIII
+SELECT diva_filter_info(diva_filter('short')).mode, diva_filter_info(diva_filter(1, 16, 'auto')).mode,
+       diva_filter_info(diva_filter('short', 16, 'DiVa++')).mode, diva_filter(NULL::VARCHAR, 16, 'diva++');
+----
+raw	raw	diva++	NULL
+
+statement ok
+CREATE MACRO diva_path(x) AS '/org/' || lpad((x // 64000)::VARCHAR, 16, '0') ||
+    '/accounts/active/invoices/' || lpad((x % 64000)::VARCHAR, 16, '0');
+
+statement ok
+SET VARIABLE f = (SELECT diva_filter(diva_path((i % 4097)*1000), 16)
+                  FROM range(8194) t(i));
+
+query IIIIII
+SELECT d.mode, d.entries, d.code_tables BETWEEN 1 AND 5, d.refined_runs > 0,
+       d.fingerprint_bits, d.size_bytes = octet_length(getvariable('f'))
+FROM (SELECT diva_filter_info(getvariable('f')) d);
+----
+diva++	4097	true	true	16	true
+
+# Includes endpoints internal to a trie, across runs and block boundaries.
+query IIIII
+SELECT count(*) FILTER (WHERE NOT diva_filter_contains(f, k)),
+       count(*) FILTER (WHERE NOT bitfilter_contains(f, k)),
+       count(*) FILTER (WHERE NOT diva_filter_may_contain_range(f, k, diva_path(x+1))),
+       count(*) FILTER (WHERE NOT diva_filter_may_contain_range(f, diva_path(x-1), k)),
+       count(*) FILTER (WHERE NOT diva_filter_may_contain_range(f, diva_path(x+10), diva_path(x+20))) > 3500
+FROM (SELECT getvariable('f') f, i * 1000 x, diva_path(i * 1000) k FROM range(1,4097) t(i));
+----
+0	0	0	0	true
+
+query III
+SELECT diva_filter_may_contain_range(getvariable('f'), 'z', 'a'),
+       diva_filter_may_contain_range(getvariable('f'), NULL, 'a'),
+       diva_filter_is_valid(getvariable('f')) AND bitfilter_is_valid(getvariable('f'));
+----
+false	NULL	true
+
+# Exercise both payload versions in a single input vector.
+query III
+WITH filters AS (SELECT getvariable('legacy') f UNION ALL SELECT diva_filter('duck', 12, 'diva++'))
+SELECT bool_and(bitfilter_contains(f, 'duck')), bool_and(diva_filter_may_contain_range(f, 'd', 'e')),
+       count(DISTINCT diva_filter_info(f).mode) FROM filters;
+----
+true	true	2
+
+foreach precision 4 8 16 24
+
+query II
+WITH keys AS (SELECT from_hex(lpad(to_hex(i*31), 8, '0')) k FROM range(3300) t(i)
+              UNION ALL SELECT k FROM (VALUES (''::BLOB), ('\x00'::BLOB), ('\x00\x00'::BLOB), ('\xFF'::BLOB)) t(k)),
+     f AS (SELECT diva_filter(k, {precision}, 'diva++') b FROM keys)
+SELECT count(*) FILTER (WHERE NOT diva_filter_contains(b, k)),
+       count(*) FILTER (WHERE NOT diva_filter_may_contain_range(b, k, k))
+FROM keys, f;
+----
+0	0
+
+endloop
+
+# Force allocation growth between encoding the left and right bounds.
+query II
+WITH t AS (SELECT repeat('abcdefgh', 2000) s),
+     f AS (SELECT diva_filter(s, 16, 'diva++') b FROM t)
+SELECT diva_filter_may_contain_range(b, repeat('a', 80), s), diva_filter_contains(b, s) FROM f, t;
+----
+true	true
+
+# A zero code length, an invalid number of models and a truncated BLOB.
+query III
+WITH h AS (SELECT hex(getvariable('f')) s)
+SELECT diva_filter_is_valid(from_hex(s[:104] || '00' || s[107:])),
+       bitfilter_is_valid(from_hex(s[:46] || 'FF' || s[49:])),
+       diva_filter_is_valid(from_hex(s[:-3])) FROM h;
+----
+false	false	false
+
+statement error
+SELECT diva_filter('x', 12, NULL);
+----
+mode cannot be NULL
+
+statement error
+SELECT diva_filter('x', 12, 'other');
+----
+mode must be
+
+statement error
+SELECT diva_filter(i, 12, 'diva++') FROM range(3) t(i);
+----
+requires VARCHAR or BLOB
+
+statement error
+SELECT diva_filter(i::VARCHAR, 12, i::VARCHAR) FROM range(3) t(i);
+----
+mode must be constant
+
+# The builder and probe must agree for each group's own code tables.
+statement ok
+SET threads = 4;
+
+statement ok
+CREATE TABLE plus_groups AS
+SELECT i % 7 AS g, diva_filter(diva_path(i * 1000), 16, 'diva++') AS b
+FROM range(35000) t(i) GROUP BY g;
+
+query II
+SELECT sum(diva_filter_info(b).entries), bool_and(diva_filter_is_valid(b))
+FROM plus_groups;
+----
+35000	true
+
+query I
+SELECT count(*) FROM plus_groups, range(1, 8) t(i)
+WHERE NOT diva_filter_may_contain_range(b, diva_path((i*7+g)*1000-1), diva_path((i*7+g)*1000+1));
+----
+0
+
+# Mixed raw and encoded payloads must not be folded into a single aggregate.
+query III
+WITH f AS (SELECT diva_filter(k, 16, 'raw') a, diva_filter(k, 16, 'diva++') b
+           FROM (SELECT diva_path(i*1000) k FROM range(1100) t(i)))
+SELECT diva_filter_info(a).mode, diva_filter_info(b).mode, a <> b FROM f;
+----
+raw	diva++	true

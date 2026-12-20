@@ -1,0 +1,264 @@
+# name: test/sql/diva_filter.test
+# description: experimental ordered range filter, boundaries, types and SQL integration
+# group: [sql]
+
+require bitfilters
+
+query IIIIII
+SELECT diva_filter_contains(f, 30), diva_filter_may_contain_range(f, 21, 29),
+       diva_filter_may_contain_range(f, 20, 20), diva_filter_may_contain_range(f, 50, 100),
+       diva_filter_may_contain_range(f, 40, 10), bitfilter_contains(f, 10)
+FROM (SELECT diva_filter(i) f FROM (VALUES (10), (20), (30), (40), (NULL)) t(i));
+----
+true	false	true	false	false	true
+
+query IIIIII
+SELECT diva_filter_info(f).entries, diva_filter_info(f).key_hash, diva_filter_info(f).key_type,
+       diva_filter_info(f).fingerprint_bits, diva_filter_info(f).expected_fpr,
+       diva_filter_is_valid(f) AND bitfilter_is_valid(f)
+FROM (SELECT diva_filter(i, 12) f FROM (VALUES (10), (10), (20), (NULL)) t(i));
+----
+2	ordered	INTEGER	12	NULL	true
+
+query IIII
+SELECT diva_filter(NULL), (SELECT diva_filter(i) FROM range(0) t(i)),
+       diva_filter_may_contain_range(NULL, 1, 2), diva_filter_contains(NULL, 1);
+----
+NULL	NULL	NULL	NULL
+
+query IIII
+SELECT diva_filter_may_contain_range(f, NULL, 20), diva_filter_may_contain_range(f, 1, NULL),
+       diva_filter_contains(f, NULL), diva_filter_may_contain_range(f, 11, 9)
+FROM (SELECT diva_filter(10) f);
+----
+NULL	NULL	NULL	false
+
+# Compare every interval containing an actual value against an exact oracle.
+# Probe ranges use a different integer width than the input.
+foreach precision 4 8 13 24
+
+query I
+WITH keys AS (SELECT (i * i * 3 - 100)::SMALLINT AS k FROM range(15) t(i)),
+     filter AS (SELECT diva_filter(k, {precision}) AS f FROM keys)
+SELECT count(*) FROM filter, range(-105, 500, 7) a(lo), range(-105, 500, 9) b(hi)
+WHERE EXISTS (SELECT 1 FROM keys WHERE k BETWEEN lo AND hi)
+  AND NOT diva_filter_may_contain_range(f, lo, hi);
+----
+0
+
+endloop
+
+# Group-size and select-checkpoint boundaries, sorting, duplicates and all
+# integer encodings. More than one stored group is needed for this test.
+foreach type TINYINT SMALLINT INTEGER BIGINT HUGEINT UTINYINT USMALLINT UINTEGER UBIGINT UHUGEINT
+
+query I
+WITH keys AS (SELECT (i % 100)::{type} k FROM range(5000) t(i)),
+     filter AS (SELECT diva_filter(k) f FROM keys)
+SELECT count(*) FROM filter, keys WHERE NOT diva_filter_contains(f, k);
+----
+0
+
+endloop
+
+foreach count 31 32 33 1023 1024 1025 2048 2049 10000
+
+query II
+WITH keys AS (SELECT (i % {count}) * 1000 - 1000000 k FROM range({count} * 3) t(i)),
+     filter AS (SELECT diva_filter(k ORDER BY k DESC) f FROM keys)
+SELECT count(*) FILTER (WHERE NOT diva_filter_contains(f, k)),
+       count(*) FILTER (WHERE NOT diva_filter_may_contain_range(f, k - 1, k + 1))
+FROM filter, keys;
+----
+0	0
+
+endloop
+
+# The full integer domain shares a canonical encoding; no narrowing cast is
+# allowed to wrap an out-of-domain bound back into the filter.
+query III
+SELECT diva_filter_contains(f, 255::UHUGEINT),
+       diva_filter_may_contain_range(f, -1::HUGEINT, 0::UHUGEINT),
+       diva_filter_may_contain_range(f, 256::UHUGEINT, 340282366920938463463374607431768211455::UHUGEINT)
+FROM (SELECT diva_filter(k) f FROM (VALUES (0::UTINYINT), (255::UTINYINT)) t(k));
+----
+true	true	false
+
+query I
+WITH keys(k) AS (VALUES ('-170141183460469231731687303715884105728'::HUGEINT), (-1::HUGEINT),
+                       (0::HUGEINT), (170141183460469231731687303715884105727::HUGEINT)),
+     filter AS (SELECT diva_filter(k) f FROM keys)
+SELECT count(*) FROM filter, keys WHERE NOT diva_filter_contains(f, k);
+----
+0
+
+query I
+WITH keys(k) AS (VALUES (0::UHUGEINT), (170141183460469231731687303715884105728::UHUGEINT),
+                       (340282366920938463463374607431768211455::UHUGEINT)),
+     filter AS (SELECT diva_filter(k) f FROM keys)
+SELECT count(*) FROM filter, keys WHERE NOT diva_filter_contains(f, k);
+----
+0
+
+foreach type DATE TIMESTAMP TIMESTAMP_S TIMESTAMP_MS TIMESTAMP_NS TIMESTAMPTZ
+
+query I
+WITH keys AS (SELECT (DATE '1970-01-01' + (i * 50 - 10000)::INTEGER)::{type} k FROM range(2000) t(i)),
+     filter AS (SELECT diva_filter(k) f FROM keys)
+SELECT count(*) FROM filter, keys
+WHERE NOT diva_filter_contains(f, k) OR NOT diva_filter_may_contain_range(f, k, k);
+----
+0
+
+endloop
+
+# Short strings use inline storage in DuckDB. Include a prefix chain, NUL,
+# arbitrary bytes and long shared prefixes; binary order must be preserved.
+foreach type VARCHAR BLOB
+
+query II
+WITH keys AS (SELECT k::{type} k FROM (VALUES (''), ('a'), ('aa'), ('ab'), ('z'),
+          (chr(0)), ('a' || chr(0)), ('a' || chr(0) || 'b'), ('xyz'),
+          (repeat('prefix', 200) || 'a'), (repeat('prefix', 200) || 'z')) t(k)),
+     filter AS (SELECT diva_filter(k) f FROM keys)
+SELECT count(*) FILTER (WHERE NOT diva_filter_contains(f, k)),
+       count(*) FILTER (WHERE NOT diva_filter_may_contain_range(f, k, k))
+FROM filter, keys;
+----
+0	0
+
+endloop
+
+query I
+WITH keys AS (SELECT from_hex(lpad(to_hex(i * 17), 8, '0')) AS k FROM range(5000) t(i)),
+     filter AS (SELECT diva_filter(k) f FROM keys)
+SELECT count(*) FROM filter, keys WHERE NOT diva_filter_contains(f, k);
+----
+0
+
+# Constant filters exercise bind-time capture, local state, and prepared plans.
+statement ok
+SET VARIABLE diva_test_filter = (SELECT diva_filter(i * 100) FROM range(5000) t(i));
+
+query II
+SELECT count(*) FILTER (WHERE NOT diva_filter_contains(getvariable('diva_test_filter'), i * 100)),
+       count(*) FILTER (WHERE NOT diva_filter_may_contain_range(getvariable('diva_test_filter'), i * 100, i * 100))
+FROM range(5000) t(i);
+----
+0	0
+
+statement ok
+PREPARE diva_probe AS SELECT diva_filter_may_contain_range(getvariable('diva_test_filter'), $1, $2);
+
+query I
+EXECUTE diva_probe(100, 100);
+----
+true
+
+statement ok
+SET threads = 4;
+
+statement ok
+CREATE TABLE diva_groups AS
+SELECT i % 47 g, diva_filter(i * 100, 13) f FROM range(100000) t(i) GROUP BY g;
+
+query III
+SELECT count(*) FILTER (WHERE NOT diva_filter_contains(f, i * 100)),
+       count(*) FILTER (WHERE NOT bitfilter_contains(f, i * 100)),
+       count(*) FILTER (WHERE NOT diva_filter_may_contain_range(f, i * 100 - 1, i * 100 + 1))
+FROM range(100000) t(i) JOIN diva_groups ON i % 47 = g;
+----
+0	0	0
+
+# Generic point probing dispatches both hash-based and ordered filters in one vector.
+query I
+WITH filters AS (SELECT diva_filter(i) f FROM range(100) t(i)
+                 UNION ALL SELECT xor8_filter(i) f FROM range(100) t(i))
+SELECT count(*) FROM filters, range(100) t(i) WHERE NOT bitfilter_contains(f, i);
+----
+0
+
+statement error
+SELECT count(*) FROM (
+  SELECT i, diva_filter(i % 37) OVER (ORDER BY i ROWS BETWEEN 35 PRECEDING AND CURRENT ROW) f
+  FROM range(100) t(i)
+) WHERE NOT diva_filter_contains(f, i % 37)
+     OR NOT diva_filter_contains(f, greatest(0, i - 35) % 37);
+----
+window frames are not supported
+
+foreach precision 3 25 NULL
+
+statement error
+SELECT diva_filter(i, {precision}) FROM range(10) t(i);
+----
+precision
+
+endloop
+
+statement error
+SELECT diva_filter(i, i::INTEGER) FROM range(10) t(i);
+----
+constant
+
+foreach value 1.5::DOUBLE 1.5::DECIMAL(4,1) [1,2] TRUE
+
+statement error
+SELECT diva_filter({value});
+----
+supported types
+
+endloop
+
+statement error
+SELECT diva_filter('a' COLLATE nocase);
+----
+binary ordering
+
+statement error
+SELECT diva_filter_may_contain_range(diva_filter(i), 0.5::DOUBLE, 1.5::DOUBLE) FROM range(10) t(i);
+----
+explicitly cast
+
+statement error
+SELECT diva_filter_contains(diva_filter(DATE '2026-01-01'), TIMESTAMP '2026-01-01');
+----
+explicitly cast
+
+query III
+SELECT diva_filter_is_valid('not a filter'::BLOB), diva_filter_is_valid(xor8_filter(1)), diva_filter_is_valid(NULL);
+----
+false	false	NULL
+
+statement error
+SELECT diva_filter_may_contain_range(xor8_filter(1), 0, 2);
+----
+not a diva_filter
+
+# The key type is untrusted. Unsupported and parameterized IDs must return
+# false from is_valid, without constructing invalid DuckDB logical types.
+query I
+WITH f AS (SELECT hex(diva_filter(42)) h),
+     mutated AS (SELECT from_hex(h[:14] || lpad(to_hex(i), 2, '0') || h[17:]) b FROM f, range(256) t(i))
+SELECT count(diva_filter_is_valid(b)) FROM mutated;
+----
+256
+
+query I
+WITH f AS (SELECT hex(diva_filter(i)) h FROM range(100) t(i))
+SELECT count(*) FROM f, range(length(h) // 2) t(i)
+WHERE diva_filter_is_valid(from_hex(h[:i * 2]));
+----
+0
+
+statement error
+SELECT diva_filter_contains(diva_filter('A'), 'a' COLLATE nocase);
+----
+explicitly cast
+
+query II
+WITH filters AS (SELECT i % 2 g, diva_filter(CASE WHEN i % 2 = 0 THEN i ELSE NULL END) f FROM range(20) t(i) GROUP BY g)
+SELECT g, diva_filter_may_contain_range(f, 0, 20) FROM filters ORDER BY g;
+----
+0	true
+1	NULL

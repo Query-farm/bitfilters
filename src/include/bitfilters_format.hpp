@@ -14,8 +14,8 @@ namespace duckdb {
 //   0   "BFLT"           magic
 //   4   uint8 version    BITFILTERS_FORMAT_VERSION
 //   5   uint8 type       BitfilterType
-//   6   uint8 hash       BitfilterHash: how the values became 64-bit keys
-//   7   uint8 key_type   LogicalTypeId of the values that were hashed
+//   6   uint8 hash       BitfilterHash: how values became keys
+//   7   uint8 key_type   LogicalTypeId of the input values
 //   8   uint8 width      DECIMAL width of the values, else 0
 //   9   uint8 scale      DECIMAL scale of the values, else 0
 //   10  6 bytes          reserved, zero
@@ -34,12 +34,13 @@ enum class BitfilterType : uint8_t {
 	BINARY_FUSE8 = 4,
 	BINARY_FUSE16 = 5,
 	BLOOM = 6,
+	DIVA = 7,
 };
 
 //! The aggregate that builds a filter type, e.g. "xor8_filter".
 const char *BitfilterTypeName(BitfilterType type);
 
-// How values become 64-bit keys. Filters are stored and probed later, possibly
+// How values become keys. Filters are stored and probed later, possibly
 // by another DuckDB version, so keys must never depend on anything DuckDB is
 // free to change -- in particular not on hash(). Values are hashed with XXH64
 // of a fixed byte encoding: the Parquet plain encoding where Parquet defines
@@ -49,9 +50,11 @@ enum class BitfilterHash : uint8_t {
 	NONE = 0,
 	//! The values were hashed with XXH64 of their encoding
 	XXH64 = 1,
+	//! Order-preserving bytes for experimental range filters
+	ORDERED = 2,
 };
 
-//! How a filter's values became 64-bit keys.
+//! How a filter's values became hash keys or ordered byte strings.
 struct BitfilterKeyFormat {
 	BitfilterHash hash = BitfilterHash::NONE;
 	LogicalTypeId key_type = LogicalTypeId::UBIGINT;
@@ -101,11 +104,13 @@ struct BitfilterBlob {
 // ====
 
 //! Computes the 64-bit key of each of the `count` values in `input` into
-//! `keys`, a UBIGINT vector, which ends up flat. NULL values get NULL keys.
+//! `keys`, a UBIGINT vector (BLOB for ORDERED), which ends up flat.
+//! NULL values get NULL keys.
 void BitfiltersComputeKeys(const BitfilterKeyFormat &format, Vector &input, Vector &keys, idx_t count);
 
 //! The keys to probe a filter with, for the values of one chunk. Values of a
-//! different type than the filter was built from are cast to that type first.
+//! different type than the filter was built from are cast to that type first,
+//! except ordered filters, which require compatible types without lossy casts.
 //! A value that cannot be cast cannot be in the filter: it is marked in
 //! `castable`, and the probe answers false for it.
 struct BitfiltersProbeKeys {
@@ -127,6 +132,8 @@ private:
 	vector<unique_ptr<Keys>> computed;
 };
 
+ScalarFunction BitfiltersDivaRangeFunction();
+
 // Probing and describing filters
 // ==============================
 
@@ -147,8 +154,11 @@ struct BitfilterInfo {
 	uint8_t r = 0;
 	optional_idx seed;
 
-	static LogicalType GetType();
-	Value ToValue() const;
+	string diva_mode;
+	idx_t diva_tries = 0;
+	idx_t diva_tables = 0;
+	static LogicalType GetType(bool diva = false);
+	Value ToValue(bool diva = false) const;
 };
 
 //! An opened filter. It reads the filter's payload in place, so the BLOB must
@@ -157,6 +167,12 @@ class BitfilterProbe {
 public:
 	virtual ~BitfilterProbe() = default;
 	virtual bool Contains(uint64_t key) const = 0;
+	virtual bool ContainsOrdered(string_t) const {
+		throw InternalException("filter does not support ordered keys");
+	}
+	virtual bool MayContainRange(string_t, string_t) const {
+		throw InternalException("filter does not support range queries");
+	}
 	//! result[i] = Contains(keys[i]) for every i < count.
 	virtual void ContainsBatch(const uint64_t *keys, idx_t count, bool *result) const = 0;
 	//! Fills in the type-specific fields of `info`.

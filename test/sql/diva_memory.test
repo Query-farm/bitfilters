@@ -1,0 +1,49 @@
+# name: test/sql/diva_memory.test
+# description: Diva grouped state spilling and allocation failure cleanup
+# group: [sql]
+
+require bitfilters
+
+statement ok
+SET threads=1;
+
+statement ok
+SET memory_limit='64MB';
+
+# Input exceeds the memory limit; grouped collection and sorting use DuckDB's
+# spillable state. Each individual filter and construction batch still fits.
+statement ok
+CREATE TABLE diva_spilled AS
+SELECT i % 128 g, diva_filter(i * 1000) f FROM range(8000000) t(i) GROUP BY g;
+
+query I
+SELECT sum(diva_filter_info(f).entries) FROM diva_spilled;
+----
+8000000
+
+query I
+SELECT count(*) FROM diva_spilled
+WHERE NOT diva_filter_may_contain_range(f, g * 1000, g * 1000)
+   OR NOT diva_filter_contains(f, ((7999999 - g) // 128 * 128 + g) * 1000);
+----
+0
+
+statement ok
+DROP TABLE diva_spilled;
+
+# An individual huge group still needs space during collection; failure must
+# leave both the connection and the allocator usable.
+statement error
+SELECT octet_length(diva_filter(i * 1000)) FROM range(8000000) t(i);
+----
+Out of Memory Error
+
+query I
+SELECT count(*) FROM duckdb_memory() WHERE tag='ALLOCATOR' AND memory_usage_bytes > 0;
+----
+0
+
+query I
+SELECT diva_filter_contains(diva_filter(i), 42) FROM range(100) t(i);
+----
+true

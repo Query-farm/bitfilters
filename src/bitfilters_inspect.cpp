@@ -10,8 +10,9 @@ namespace duckdb {
 
 namespace {
 
-constexpr BitfilterType ALL_TYPES[] = {BitfilterType::QUOTIENT,     BitfilterType::XOR8,          BitfilterType::XOR16,
-                                       BitfilterType::BINARY_FUSE8, BitfilterType::BINARY_FUSE16, BitfilterType::BLOOM};
+constexpr BitfilterType ALL_TYPES[] = {BitfilterType::QUOTIENT, BitfilterType::XOR8, BitfilterType::XOR16,
+                                      BitfilterType::BINARY_FUSE8, BitfilterType::BINARY_FUSE16, BitfilterType::BLOOM,
+                                      BitfilterType::DIVA};
 
 // The function names are built at load time; they have to outlive the
 // functions that report them in errors.
@@ -70,7 +71,7 @@ void InfoFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 		info.key_type = parsed.keys.KeyTypeName();
 		info.size_bytes = blob.GetSize();
 		probe->Describe(info);
-		result.SetValue(i, info.ToValue());
+		result.SetValue(i, info.ToValue(type && *type == BitfilterType::DIVA));
 	}
 }
 
@@ -120,7 +121,7 @@ void RegisterScalar(ExtensionLoader &loader, const string &name, ScalarFunction 
 }
 
 constexpr const char *INFO_FIELDS =
-    "filter_type, format_version (0 for a BLOB without header), key_hash (none or xxhash64), "
+    "filter_type, format_version (0 for a BLOB without header), key_hash (none, xxhash64 or ordered), "
     "key_type, size_bytes, entries, capacity, load_factor, fingerprint_bits, bits_per_entry, expected_fpr, q, r "
     "and seed; fields a filter type does not have are NULL";
 
@@ -132,18 +133,23 @@ struct TypeConstant {
 template <BitfilterType TYPE>
 void RegisterTypeFunctions(ExtensionLoader &loader) {
 	const string base = BitfilterTypeName(TYPE);
+	const string args = TYPE == BitfilterType::QUOTIENT ? "8, " : TYPE == BitfilterType::BLOOM ? "1000, 0.01, " : "";
 	RegisterScalar(
 	    loader, base + "_info",
-	    ScalarFunction({LogicalType::BLOB}, BitfilterInfo::GetType(), InfoFunction<&TypeConstant<TYPE>::value>),
-	    Describe(StringUtil::Format("Describes a %s BLOB: %s.", base, INFO_FIELDS), {"filter"}, {LogicalType::BLOB},
-	             StringUtil::Format("SELECT %s_info(filter) FROM filters", base)));
+	    ScalarFunction({LogicalType::BLOB}, BitfilterInfo::GetType(TYPE == BitfilterType::DIVA),
+	                   InfoFunction<&TypeConstant<TYPE>::value>),
+	    Describe(StringUtil::Format("Describes a %s BLOB: %s.", base, INFO_FIELDS) +
+	                 (TYPE == BitfilterType::DIVA ? " Also returns mode, code_tables and refined_runs." : ""),
+	             {"filter"}, {LogicalType::BLOB},
+	             StringUtil::Format("SELECT %s_info(%s(%si)) AS info FROM range(100) t(i)", base, base, args)));
 	RegisterScalar(
 	    loader, base + "_is_valid",
 	    ScalarFunction({LogicalType::BLOB}, LogicalType::BOOLEAN, IsValidFunction<&TypeConstant<TYPE>::value>),
 	    Describe(StringUtil::Format("Returns whether a BLOB is a structurally valid %s, instead of raising the error "
 	                                "%s_contains would.",
 	                                base, base),
-	             {"filter"}, {LogicalType::BLOB}, StringUtil::Format("SELECT %s_is_valid(filter) FROM filters", base)));
+	             {"filter"}, {LogicalType::BLOB},
+	             StringUtil::Format("SELECT %s_is_valid(%s(%si)) AS valid FROM range(100) t(i)", base, base, args)));
 }
 
 } // namespace
@@ -155,10 +161,11 @@ void LoadBitfiltersInspect(ExtensionLoader &loader) {
 	RegisterTypeFunctions<BitfilterType::BINARY_FUSE8>(loader);
 	RegisterTypeFunctions<BitfilterType::BINARY_FUSE16>(loader);
 	RegisterTypeFunctions<BitfilterType::BLOOM>(loader);
+	RegisterTypeFunctions<BitfilterType::DIVA>(loader);
 
 	RegisterScalar(loader, "bitfilter_contains", BitfiltersContainsFunction(nullptr),
 	               Describe("Tests if any bitfilters filter may contain a value; the filter's header says what kind "
-	                        "of filter it is and how its values were hashed. Returns true if the value might be in "
+	                        "of filter it is and how its values were encoded. Returns true if the value might be in "
 	                        "the set, or false if it is definitely not.",
 	                        {"filter", "value"}, {LogicalType::BLOB, LogicalType::ANY},
 	                        "SELECT bitfilter_contains(filter, 42) FROM filters"));

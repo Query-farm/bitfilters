@@ -1,4 +1,5 @@
 #include "bitfilters_format.hpp"
+#include "bitfilters_diva_filter.hpp"
 #include "bitfilters_xxhash.hpp"
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/enum_util.hpp"
@@ -22,11 +23,11 @@ namespace {
 constexpr char BITFILTERS_MAGIC[4] = {'B', 'F', 'L', 'T'};
 
 bool IsKnownType(uint8_t type) {
-	return type >= static_cast<uint8_t>(BitfilterType::QUOTIENT) && type <= static_cast<uint8_t>(BitfilterType::BLOOM);
+	return type >= static_cast<uint8_t>(BitfilterType::QUOTIENT) && type <= static_cast<uint8_t>(BitfilterType::DIVA);
 }
 
 bool IsKnownHash(uint8_t hash) {
-	return hash <= static_cast<uint8_t>(BitfilterHash::XXH64);
+	return hash <= static_cast<uint8_t>(BitfilterHash::ORDERED);
 }
 
 // The Parquet plain encoding of a fixed-width value, hashed the way Parquet
@@ -170,6 +171,8 @@ const char *BitfilterTypeName(BitfilterType type) {
 		return "binary_fuse8_filter";
 	case BitfilterType::BINARY_FUSE16:
 		return "binary_fuse16_filter";
+	case BitfilterType::DIVA:
+		return "diva_filter";
 	case BitfilterType::BLOOM:
 		return "bloom_filter";
 	}
@@ -241,6 +244,8 @@ const char *BitfilterKeyFormat::HashName() const {
 	switch (hash) {
 	case BitfilterHash::NONE:
 		return "none";
+	case BitfilterHash::ORDERED:
+		return "ordered";
 	case BitfilterHash::XXH64:
 		return "xxhash64";
 	}
@@ -285,14 +290,27 @@ BitfilterBlob BitfilterBlob::Parse(const string_t &blob, const char *function) {
 	result.keys.key_type = static_cast<LogicalTypeId>(data[7]);
 	result.keys.width = data[8];
 	result.keys.scale = data[9];
+	if ((result.type == BitfilterType::DIVA) != (result.keys.hash == BitfilterHash::ORDERED)) {
+		throw InvalidInputException("%s: incompatible filter type and key encoding", function);
+	}
+	if (result.type == BitfilterType::DIVA && !DivaIsValidKeyFormat(result.keys)) {
+		throw InvalidInputException("%s: invalid Diva key format", function);
+	}
 	result.payload = data + BITFILTERS_HEADER_SIZE;
 	result.payload_size = size - BITFILTERS_HEADER_SIZE;
+	if (result.type == BitfilterType::DIVA && result.payload_size >= 5 && result.payload[4] == 2 &&
+	    result.keys.key_type != LogicalTypeId::VARCHAR && result.keys.key_type != LogicalTypeId::BLOB) {
+		throw InvalidInputException("%s: invalid Diva++ key type", function);
+	}
 	return result;
 }
 
 BitfilterBlob BitfilterBlob::Expect(const string_t &blob, BitfilterType type, const char *function) {
 	auto result = Parse(blob, function);
 	if (!result.has_header) {
+		if (type == BitfilterType::DIVA) {
+			throw InvalidInputException("%s: Diva filters require a bitfilters header", function);
+		}
 		result.type = type;
 		return result;
 	}
@@ -305,6 +323,9 @@ BitfilterBlob BitfilterBlob::Expect(const string_t &blob, BitfilterType type, co
 
 void BitfiltersComputeKeys(const BitfilterKeyFormat &format, Vector &input, Vector &keys, idx_t count) {
 	switch (format.hash) {
+	case BitfilterHash::ORDERED:
+		DivaComputeKeys(input, keys, count);
+		break;
 	case BitfilterHash::NONE:
 		D_ASSERT(input.GetType().id() == LogicalTypeId::UBIGINT);
 		WriteKeys<uint64_t>(input, keys, count, [](uint64_t value) { return value; });
@@ -350,9 +371,16 @@ const BitfiltersProbeKeys::Keys &BitfiltersProbeKeys::Get(const BitfilterKeyForm
 	}
 	auto entry = make_uniq<Keys>();
 	entry->format = format;
-	entry->keys = make_uniq<Vector>(LogicalType::UBIGINT, count);
+	entry->keys =
+	    make_uniq<Vector>(format.hash == BitfilterHash::ORDERED ? LogicalType::BLOB : LogicalType::UBIGINT, count);
 	entry->castable.Initialize(count);
 
+	if (format.hash == BitfilterHash::ORDERED) {
+		DivaCheckProbeType(format, values.GetType(), function);
+		DivaComputeKeys(values, *entry->keys, count);
+		computed.push_back(std::move(entry));
+		return *computed.back();
+	}
 	auto &value_type = values.GetType();
 	auto key_type = format.KeyLogicalType();
 	if (format.hash == BitfilterHash::NONE && value_type.id() != LogicalTypeId::UBIGINT && !value_type.IsIntegral()) {
@@ -388,7 +416,7 @@ const BitfiltersProbeKeys::Keys &BitfiltersProbeKeys::Get(const BitfilterKeyForm
 	return *computed.back();
 }
 
-LogicalType BitfilterInfo::GetType() {
+LogicalType BitfilterInfo::GetType(bool diva) {
 	child_list_t<LogicalType> children;
 	children.emplace_back("filter_type", LogicalType::VARCHAR);
 	children.emplace_back("format_version", LogicalType::UTINYINT);
@@ -404,10 +432,15 @@ LogicalType BitfilterInfo::GetType() {
 	children.emplace_back("q", LogicalType::UTINYINT);
 	children.emplace_back("r", LogicalType::UTINYINT);
 	children.emplace_back("seed", LogicalType::UBIGINT);
+	if (diva) {
+		children.emplace_back("mode", LogicalType::VARCHAR);
+		children.emplace_back("code_tables", LogicalType::UBIGINT);
+		children.emplace_back("refined_runs", LogicalType::UBIGINT);
+	}
 	return LogicalType::STRUCT(std::move(children));
 }
 
-Value BitfilterInfo::ToValue() const {
+Value BitfilterInfo::ToValue(bool diva) const {
 	auto optional_count = [](const optional_idx &value) {
 		return value.IsValid() ? Value::UBIGINT(value.GetIndex()) : Value(LogicalType::UBIGINT);
 	};
@@ -435,6 +468,11 @@ Value BitfilterInfo::ToValue() const {
 	children.emplace_back("q", optional_bits(q));
 	children.emplace_back("r", optional_bits(r));
 	children.emplace_back("seed", optional_count(seed));
+	if (diva) {
+		children.emplace_back("mode", Value(diva_mode));
+		children.emplace_back("code_tables", Value::UBIGINT(diva_tables));
+		children.emplace_back("refined_runs", Value::UBIGINT(diva_tries));
+	}
 	return Value::STRUCT(std::move(children));
 }
 
@@ -449,6 +487,8 @@ unique_ptr<BitfilterProbe> BitfiltersOpen(BitfilterType type, const_data_ptr_t p
 	case BitfilterType::BINARY_FUSE8:
 	case BitfilterType::BINARY_FUSE16:
 		return BinaryFuseFilterOpen(type, payload, size, function);
+	case BitfilterType::DIVA:
+		return DivaFilterOpen(payload, size, function, allocator);
 	case BitfilterType::BLOOM:
 		return BloomFilterOpen(payload, size, function);
 	}
@@ -472,6 +512,8 @@ const char *ContainsFunctionName(optional_ptr<const BitfilterType> type) {
 		return "binary_fuse8_filter_contains";
 	case BitfilterType::BINARY_FUSE16:
 		return "binary_fuse16_filter_contains";
+	case BitfilterType::DIVA:
+		return "diva_filter_contains";
 	case BitfilterType::BLOOM:
 		return "bloom_filter_contains";
 	}
@@ -589,6 +631,17 @@ void WriteResults(BitfilterProbe &probe, const BitfiltersProbeKeys::Keys &keys, 
                   idx_t count) {
 	auto value_validity = values.Validity();
 	auto writer = FlatVector::Writer<bool>(result, count);
+	if (keys.format.hash == BitfilterHash::ORDERED) {
+		auto ordered = keys.keys->template Values<string_t>();
+		for (idx_t i = 0; i < count; i++) {
+			if (!value_validity.IsValid(i)) {
+				writer.WriteNull();
+			} else {
+				writer.WriteValue(probe.ContainsOrdered(ordered[i].GetValue()));
+			}
+		}
+		return;
+	}
 	auto found = make_unsafe_uniq_array<bool>(count);
 	probe.ContainsBatch(FlatVector::GetData<uint64_t>(*keys.keys), count, found.get());
 	for (idx_t i = 0; i < count; i++) {
@@ -677,6 +730,13 @@ void ContainsFunction<TYPE_ID>::Execute(DataChunk &args, ExpressionState &state,
 	auto batch_found = make_unsafe_uniq_array<bool>(count);
 	for (auto &filter_rows : opened) {
 		auto &keys = probe_keys.Get(filter_rows.format);
+		if (filter_rows.format.hash == BitfilterHash::ORDERED) {
+			auto ordered = keys.keys->template Values<string_t>();
+			for (auto row : filter_rows.rows) {
+				found[row] = filter_rows.probe->ContainsOrdered(ordered[row].GetValue());
+			}
+			continue;
+		}
 		auto key_data = FlatVector::GetData<uint64_t>(*keys.keys);
 		const auto row_count = filter_rows.rows.size();
 		for (idx_t r = 0; r < row_count; r++) {
@@ -699,6 +759,52 @@ void ContainsFunction<TYPE_ID>::Execute(DataChunk &args, ExpressionState &state,
 	}
 }
 
+void DivaRangeExecute(DataChunk &args, ExpressionState &state, Vector &result) {
+	constexpr auto type = BitfilterType::DIVA;
+	constexpr const char *name = "diva_filter_may_contain_range";
+	const auto count = args.size();
+	BitfiltersProbeKeys left(args.data[1], count, name), right(args.data[2], count, name);
+	auto left_valid = args.data[1].Validity();
+	auto right_valid = args.data[2].Validity();
+	auto filters = args.data[0].Values<string_t>();
+	auto local = ExecuteFunctionState::GetFunctionState(state);
+	struct Opened {
+		unique_ptr<BitfilterProbe> probe;
+		BitfilterKeyFormat format;
+		idx_t size;
+	};
+	unordered_map<const char *, Opened> opened;
+	auto writer = FlatVector::Writer<bool>(result, count);
+	for (idx_t i = 0; i < count; i++) {
+		if (!left_valid.IsValid(i) || !right_valid.IsValid(i) || (!local && !filters[i].IsValid())) {
+			writer.WriteNull();
+			continue;
+		}
+		BitfilterProbe *probe;
+		BitfilterKeyFormat format;
+		if (local) {
+			auto &constant = local->Cast<ConstantFilterState>();
+			probe = constant.probe.get();
+			format = constant.keys;
+		} else {
+			auto blob = filters[i].GetValue();
+			auto entry = opened.find(blob.GetData());
+			if (entry == opened.end() || entry->second.size != blob.GetSize()) {
+				Opened item;
+				item.probe = OpenFilter(blob, &type, BufferAllocator::Get(state.GetContext()), name, item.format);
+				item.size = blob.GetSize();
+				entry = opened.insert_or_assign(blob.GetData(), std::move(item)).first;
+			}
+			probe = entry->second.probe.get();
+			format = entry->second.format;
+		}
+		auto &lo = left.Get(format);
+		auto &hi = right.Get(format);
+		writer.WriteValue(probe->MayContainRange(lo.keys->Values<string_t>()[i].GetValue(),
+		                                        hi.keys->Values<string_t>()[i].GetValue()));
+	}
+}
+
 template <uint8_t TYPE_ID>
 ScalarFunction MakeContainsFunction() {
 	using OP = ContainsFunction<TYPE_ID>;
@@ -711,6 +817,16 @@ ScalarFunction MakeContainsFunction() {
 }
 
 } // namespace
+
+ScalarFunction BitfiltersDivaRangeFunction() {
+	using OP = ContainsFunction<static_cast<uint8_t>(BitfilterType::DIVA)>;
+	ScalarFunction function({LogicalType::BLOB, LogicalType::ANY, LogicalType::ANY}, LogicalType::BOOLEAN, DivaRangeExecute);
+	function.SetBindCallback(OP::Bind);
+	function.SetInitStateCallback(OP::InitLocalState);
+	function.SetSerializeCallback(ConstantFilterData::Serialize);
+	function.SetDeserializeCallback(ConstantFilterData::Deserialize);
+	return function;
+}
 
 ScalarFunction BitfiltersContainsFunction(optional_ptr<const BitfilterType> type) {
 	if (!type) {
@@ -727,6 +843,8 @@ ScalarFunction BitfiltersContainsFunction(optional_ptr<const BitfilterType> type
 		return MakeContainsFunction<static_cast<uint8_t>(BitfilterType::BINARY_FUSE8)>();
 	case BitfilterType::BINARY_FUSE16:
 		return MakeContainsFunction<static_cast<uint8_t>(BitfilterType::BINARY_FUSE16)>();
+	case BitfilterType::DIVA:
+		return MakeContainsFunction<static_cast<uint8_t>(BitfilterType::DIVA)>();
 	case BitfilterType::BLOOM:
 		return MakeContainsFunction<static_cast<uint8_t>(BitfilterType::BLOOM)>();
 	}
