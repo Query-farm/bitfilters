@@ -10,6 +10,14 @@ SET threads=1;
 statement ok
 SET memory_limit='64MB';
 
+statement ok
+SET temp_directory = '{TEST_DIR}/diva_spill';
+
+# DuckDB 2.0.1 can choose a perfect hash aggregate for this small integer
+# domain. Use the spillable hash aggregate for this test (duckdb/duckdb#29163).
+statement ok
+SET perfect_ht_threshold=0;
+
 # Input exceeds the memory limit; grouped collection and sorting use DuckDB's
 # spillable state. Each individual filter and construction batch still fits.
 statement ok
@@ -30,6 +38,9 @@ WHERE NOT diva_filter_may_contain_range(f, g * 1000, g * 1000)
 
 statement ok
 DROP TABLE diva_spilled;
+
+statement ok
+RESET perfect_ht_threshold;
 
 # An individual huge group still needs space during collection; failure must
 # leave both the connection and the allocator usable.

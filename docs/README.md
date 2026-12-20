@@ -174,10 +174,14 @@ buffer allocator. It does not make another full contiguous copy of the input.
 The output and construction buffers still need memory, and collection of one
 large group can exhaust the limit before sorting begins.
 
-A local ARM64 release run built eight million BIGINT values in 128 groups under
+A local ARM64 DuckDB 2.0.0 run built eight million BIGINT values in 128 groups under
 `memory_limit = '64MB'`, peaking at 58.1 MB of buffer memory and 35.2 MB of spill
 files. One group containing those same eight million values exceeded that
-limit. These are measurements, not fixed bounds.
+limit. On DuckDB 2.0.1 the same grouped query picked Perfect Hash Group By
+and ran out of memory. The spill test sets `perfect_ht_threshold = 0`
+to exercise Hash Group By. With that plan, the eight million values fit
+under the same 64 MB limit with disk spilling. Check the plan with
+`EXPLAIN` before assuming a grouped build can spill.
 
 ### Diva++ SQL measurements
 
